@@ -1,0 +1,167 @@
+=====================================================================
+ 25070725015_queries.txt — Every SQL query used in the Student Performance Analyzer
+ Irrinki Meenakshi Janaki · PRN 25070725015
+ (%s = parameter placeholder filled safely by mysql.connector — no string formatting)
+=====================================================================
+
+──────────── LOGIN SYSTEM ────────────
+
+-- Fetch the stored hash, role and active flag for the typed username so Python can verify the password.
+SELECT id, password_hash, role, is_active FROM users WHERE username = %s;
+
+-- After a student logs in, find the student record linked to their account (stored in session["student_id"]).
+SELECT id FROM students WHERE user_id = %s;
+
+──────────── AUDIT LOG ────────────
+
+-- Record every INSERT/UPDATE/DELETE and LOGIN/LOGOUT event; user_id is NULL for unknown usernames.
+INSERT INTO audit_log (user_id, action, details) VALUES (%s, %s, %s);
+
+-- Admin view: the 20 most recent audit entries with usernames (LEFT JOIN keeps rows whose user_id is NULL).
+SELECT a.id, COALESCE(u.username, '-'), a.action, a.details, a.timestamp
+FROM audit_log a LEFT JOIN users u ON u.id = a.user_id
+ORDER BY a.timestamp DESC, a.id DESC LIMIT 20;
+
+──────────── STUDENT CRUD ────────────
+
+-- Add a new student with values typed by the user at runtime.
+INSERT INTO students (name, department, marks) VALUES (%s, %s, %s);
+
+-- List all students sorted by ID for the tabular "View All" screen.
+SELECT id, name, department, marks, user_id, enrolled_at FROM students ORDER BY id;
+
+-- Case-insensitive department search (LOWER on both sides; column collation is also _ci).
+SELECT id, name, department, marks, user_id, enrolled_at FROM students
+WHERE LOWER(department) = LOWER(%s) ORDER BY id;
+
+-- Load one student before update/delete so the user sees current values and we can confirm it exists.
+SELECT id, name, department, marks FROM students WHERE id = %s;
+
+-- Update department and/or marks for one student (unchanged fields re-use the old value).
+UPDATE students SET department = %s, marks = %s WHERE id = %s;
+
+-- Delete one student (Admin only, after typed YES confirmation).
+DELETE FROM students WHERE id = %s;
+
+-- Student role: show only the record linked to the logged-in user, with grade from the view.
+SELECT s.id, s.name, s.department, s.marks, g.grade, s.enrolled_at
+FROM students s JOIN v_student_grades g ON g.id = s.id
+WHERE s.user_id = %s;
+
+──────────── ANALYTICS / DASHBOARD ────────────
+
+-- Dashboard headline numbers: total, average, highest, lowest marks, number of departments.
+SELECT COUNT(*), ROUND(AVG(marks),2), MAX(marks), MIN(marks), COUNT(DISTINCT department) FROM students;
+
+-- Dashboard: total users and how many are active (is_active is 0/1 so SUM counts active ones).
+SELECT COUNT(*), SUM(is_active) FROM users;
+
+-- Dashboard: current topper.
+SELECT name, marks FROM students ORDER BY marks DESC LIMIT 1;
+
+-- Analytics summary table: total, average, highest, lowest marks.
+SELECT COUNT(*), ROUND(AVG(marks),2), MAX(marks), MIN(marks) FROM students;
+
+-- Grade distribution in ONE pass: CASE inside SUM turns each band test into 1/0 and adds them up.
+SELECT SUM(CASE WHEN marks >= 90 THEN 1 ELSE 0 END) AS A,
+       SUM(CASE WHEN marks >= 75 AND marks < 90 THEN 1 ELSE 0 END) AS B,
+       SUM(CASE WHEN marks >= 60 AND marks < 75 THEN 1 ELSE 0 END) AS C,
+       SUM(CASE WHEN marks >= 40 AND marks < 60 THEN 1 ELSE 0 END) AS D,
+       SUM(CASE WHEN marks < 40 THEN 1 ELSE 0 END) AS F
+FROM students;
+
+-- Department-wise count, average, highest and lowest using GROUP BY.
+SELECT department, COUNT(*), ROUND(AVG(marks),2), MAX(marks), MIN(marks)
+FROM students GROUP BY department ORDER BY department;
+
+-- Marks Distribution Report: student count per grade band, using the v_student_grades view.
+SELECT grade, COUNT(*) FROM v_student_grades GROUP BY grade ORDER BY grade;
+
+──────────── ADDITIONAL OPERATIONS ────────────
+
+-- Top 3 performers.
+SELECT name, department, marks FROM students ORDER BY marks DESC LIMIT 3;
+
+-- Department leaderboard: departments ranked by average marks, highest first (from v_dept_stats view).
+SELECT department, total, avg_marks, max_marks FROM v_dept_stats ORDER BY avg_marks DESC;
+
+-- Add bonus marks to a whole department; LEAST() caps the result at 100 inside SQL.
+UPDATE students SET marks = LEAST(marks + %s, 100) WHERE LOWER(department) = LOWER(%s);
+
+-- Export: students at or above a user-chosen threshold, with grade, written to CSV.
+SELECT id, name, department, marks, grade FROM v_student_grades WHERE marks >= %s ORDER BY marks DESC;
+
+──────────── USER MANAGEMENT (Admin) ────────────
+
+-- Create a login account; password is stored only as salt$sha256 hash.
+INSERT INTO users (username, password_hash, role) VALUES (%s, %s, %s);
+
+-- If the new account is a student, create the linked student record in the SAME transaction.
+INSERT INTO students (name, department, marks, user_id) VALUES (%s, %s, %s, %s);
+
+-- List users WITHOUT password_hash; IF() converts 1/0 to readable status.
+SELECT id, username, role, IF(is_active, 'Active', 'Disabled'), created_at FROM users ORDER BY id;
+
+-- Check the user exists and read current status before toggling.
+SELECT username, is_active FROM users WHERE id = %s;
+
+-- Flip is_active between 1 and 0 (disable / re-enable an account).
+UPDATE users SET is_active = 1 - is_active WHERE id = %s;
+
+──────────── MYSQL APPLICATION USERS (Admin) ────────────
+
+-- Remove an old copy so the menu option can be run more than once.
+DROP USER IF EXISTS 'spa_admin'@'localhost';   -- likewise spa_faculty, spa_student
+
+-- Create the three MySQL accounts that mirror the three application roles.
+CREATE USER 'spa_admin'@'localhost'   IDENTIFIED BY 'SpaAdmin@123';
+CREATE USER 'spa_faculty'@'localhost' IDENTIFIED BY 'SpaFaculty@123';
+CREATE USER 'spa_student'@'localhost' IDENTIFIED BY 'SpaStudent@123';
+
+-- Admin role: full control of the project database only (not the whole server).
+GRANT ALL PRIVILEGES ON spa_db.* TO 'spa_admin'@'localhost';
+
+-- Faculty role: can read/add/update students but has NO DELETE; can write audit entries.
+GRANT SELECT, INSERT, UPDATE ON spa_db.students         TO 'spa_faculty'@'localhost';
+GRANT SELECT                 ON spa_db.users            TO 'spa_faculty'@'localhost';
+GRANT SELECT, INSERT         ON spa_db.audit_log        TO 'spa_faculty'@'localhost';
+GRANT SELECT                 ON spa_db.v_student_grades TO 'spa_faculty'@'localhost';
+GRANT SELECT                 ON spa_db.v_dept_stats     TO 'spa_faculty'@'localhost';
+
+-- Student role: read-only on data; may only append login/logout rows to audit_log.
+GRANT SELECT ON spa_db.students         TO 'spa_student'@'localhost';
+GRANT SELECT ON spa_db.users            TO 'spa_student'@'localhost';
+GRANT INSERT ON spa_db.audit_log        TO 'spa_student'@'localhost';
+GRANT SELECT ON spa_db.v_student_grades TO 'spa_student'@'localhost';
+GRANT SELECT ON spa_db.v_dept_stats     TO 'spa_student'@'localhost';
+
+-- Reload the grant tables so new privileges take effect immediately.
+FLUSH PRIVILEGES;
+
+──────────── SETUP-ONLY (25070725015_setup.sql) ────────────
+
+-- Fresh database with case-insensitive Unicode collation.
+CREATE DATABASE spa_db CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+
+-- Tables with PRIMARY KEY, FOREIGN KEY, CHECK and COLLATE clauses: see 25070725015_setup.sql section 2.
+
+-- Seed password hashes in SQL with the same scheme Python uses: salt + '$' + SHA-256(salt + password).
+INSERT INTO users (username, password_hash, role)
+VALUES ('admin', CONCAT('a1b2c3d4e5f60718','$',SHA2(CONCAT('a1b2c3d4e5f60718','admin123'),256)), 'admin');
+
+-- View: each student with a letter grade (used by own-record, distribution report and CSV export).
+CREATE OR REPLACE VIEW v_student_grades AS
+SELECT id, name, department, marks,
+       CASE WHEN marks >= 90 THEN 'A' WHEN marks >= 75 THEN 'B'
+            WHEN marks >= 60 THEN 'C' WHEN marks >= 40 THEN 'D' ELSE 'F' END AS grade
+FROM students;
+
+-- View: per-department statistics (used by the leaderboard).
+CREATE OR REPLACE VIEW v_dept_stats AS
+SELECT department, COUNT(*) AS total, ROUND(AVG(marks),2) AS avg_marks,
+       MAX(marks) AS max_marks, MIN(marks) AS min_marks
+FROM students GROUP BY department;
+
+-- View: user list without password hashes, safe to expose.
+CREATE OR REPLACE VIEW v_users_public AS
+SELECT id, username, role, is_active, created_at FROM users;
